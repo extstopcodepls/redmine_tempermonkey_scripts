@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Redmine - podgląd podzadań w iframe
 // @namespace    redmine-subtask-preview
-// @version      1.3.0
+// @version      1.4.0
 // @description  Podgląd podzadań Redmine w wysuwanym panelu iframe
 // @match        https://redmine.x-code.pl/issues*
 // @match        https://redmine.x-code.pl/projects/*
@@ -10,6 +10,8 @@
 // @run-at       document-idle
 // @noframes
 //
+// @history      1.4.1 jawne odświeżanie głównej strony po zapisie
+// @history      1.4.0 opcjonalne odświeżanie strony po zapisie zagadnienia
 // @history      1.3.0 pogląd na mojej stronie
 // ==/UserScript==
 
@@ -48,11 +50,17 @@
     const DEFAULT_WIDTH = 950;
     const MIN_WIDTH = 450;
 
+    const REFRESH_AFTER_SAVE_KEY = 'redmine-preview-refresh-after-save';
+    const RESTORE_PREVIEW_KEY = 'redmine-preview-restore';
+
     let panel = null;
     let iframe = null;
     let titleElement = null;
     let openOriginalLink = null;
     let loadingElement = null;
+
+    let refreshAfterSaveCheckbox = null;
+    let pendingIssueSave = null;
 
     let isFullscreen = false;
     let widthBeforeFullscreen = null;
@@ -226,14 +234,47 @@
                 id="redmine-preview-reload"
                 class="redmine-preview-toolbar-button"
                 type="button"
-                title="Odśwież"
+                title="Odśwież podgląd"
             >
                 ↻
+            </button>
+
+            <button
+                id="redmine-preview-copy-link"
+                class="redmine-preview-toolbar-button"
+                type="button"
+                title="Kopiuj link"
+            >
+                ⧉
             </button>
 
             <div id="redmine-preview-title">
                 Podgląd Redmine
             </div>
+
+            <label
+                title="Po poprawnym zapisie odśwież stronę główną i przywróć podgląd zagadnienia"
+                style="
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 4px;
+                    flex-shrink: 0;
+                    margin: 0 4px;
+                    white-space: nowrap;
+                    font-size: 12px;
+                    font-weight: normal;
+                    color: #333;
+                    cursor: pointer;
+                "
+            >
+                <input
+                    id="redmine-preview-refresh-after-save"
+                    type="checkbox"
+                    checked
+                    style="margin: 0;"
+                >
+                Odśwież stronę
+            </label>
 
             <button
                 id="redmine-preview-fullscreen"
@@ -317,6 +358,29 @@
         openOriginalLink = panel.querySelector('#redmine-preview-open');
         loadingElement = panel.querySelector('#redmine-preview-loading');
 
+        refreshAfterSaveCheckbox =
+            panel.querySelector('#redmine-preview-refresh-after-save');
+
+        try {
+            refreshAfterSaveCheckbox.checked =
+                sessionStorage.getItem(REFRESH_AFTER_SAVE_KEY) === '1';
+        } catch (error) {
+            console.warn('[Redmine preview] Odczyt ustawienia:', error);
+        }
+
+        refreshAfterSaveCheckbox.addEventListener('change', () => {
+            pendingIssueSave = null;
+
+            try {
+                sessionStorage.setItem(
+                    REFRESH_AFTER_SAVE_KEY,
+                    refreshAfterSaveCheckbox.checked ? '1' : '0'
+                );
+            } catch (error) {
+                console.warn('[Redmine preview] Zapis ustawienia:', error);
+            }
+        });
+
         /*
          * Sandbox jest opcjonalny.
          *
@@ -351,6 +415,8 @@
         panel
             .querySelector('#redmine-preview-back')
             .addEventListener('click', () => {
+                pendingIssueSave = null;
+
                 try {
                     iframe.contentWindow.history.back();
                 } catch (error) {
@@ -361,6 +427,8 @@
         panel
             .querySelector('#redmine-preview-forward')
             .addEventListener('click', () => {
+                pendingIssueSave = null;
+
                 try {
                     iframe.contentWindow.history.forward();
                 } catch (error) {
@@ -371,10 +439,22 @@
         panel
             .querySelector('#redmine-preview-reload')
             .addEventListener('click', () => {
+                pendingIssueSave = null;
+
                 try {
                     iframe.contentWindow.location.reload();
                 } catch (error) {
                     console.warn('[Redmine preview] Odśwież:', error);
+                }
+            });
+
+        panel
+            .querySelector('#redmine-preview-copy-link')
+            .addEventListener('click', async () => {
+                try {
+                    await navigator.clipboard.writeText(iframe.contentWindow.location.href);
+                } catch (error) {
+                    console.warn('[Redmine preview] Kopiuj link:', error);
                 }
             });
 
@@ -482,6 +562,8 @@
     // -------------------------------------------------------------------------
 
     function openPreview(url) {
+        pendingIssueSave = null;
+
         createPanel();
 
         panel.style.display = 'block';
@@ -533,7 +615,12 @@
                 currentTitle ||
                 currentUrl;
 
+            frameDocument.addEventListener('submit', handleIssueFormSubmit, true);
+            handleIssueSaveResult(frameWindow, frameDocument);
+
         } catch (error) {
+            pendingIssueSave = null;
+
             /*
              * Jeżeli iframe został przekierowany na inną domenę,
              * Same Origin Policy uniemożliwi odczyt jego zawartości.
@@ -551,10 +638,120 @@
     }
 
     // -------------------------------------------------------------------------
+    // Odświeżenie strony głównej po poprawnym zapisie zagadnienia
+    // -------------------------------------------------------------------------
+
+    function handleIssueFormSubmit(event) {
+        if (!refreshAfterSaveCheckbox?.checked || event.defaultPrevented) {
+            return;
+        }
+
+        const form = event.target;
+
+        if (!form.matches?.('form#issue-form') || form.method.toLowerCase() !== 'post') {
+            return;
+        }
+
+        const action = new URL(form.action, form.ownerDocument.baseURI);
+
+        if (
+            action.origin !== location.origin ||
+            !/\/issues\/\d+\/?$/.test(action.pathname)
+        ) {
+            return;
+        }
+
+        // Zapamiętujemy wysłanie, ale jeszcze nie odświeżamy strony.
+        // Samo zdarzenie pozwala później sprawdzić również preventDefault().
+        pendingIssueSave = {
+            issueUrl: action.origin + action.pathname.replace(/\/$/, ''),
+            event
+        };
+    }
+
+    function handleIssueSaveResult(frameWindow, frameDocument) {
+        const pending = pendingIssueSave;
+        pendingIssueSave = null;
+
+        if (
+            !pending ||
+            !refreshAfterSaveCheckbox.checked ||
+            pending.event.defaultPrevented ||
+            pending.event.target.ownerDocument === frameDocument
+        ) {
+            return;
+        }
+
+        if (frameDocument.querySelector('#errorExplanation, #flash_error, .flash.error')) {
+            return;
+        }
+
+        const current = new URL(frameWindow.location.href);
+        const currentIssueUrl = current.origin + current.pathname.replace(/\/$/, '');
+        const navigation = frameWindow.performance.getEntriesByType('navigation')[0];
+
+        if (navigation?.type === 'back_forward') {
+            return;
+        }
+
+        // Redmine po zmianie pokazuje komunikat powodzenia.
+        // Zapis bez zmian może nie mieć komunikatu, ale przekierowuje do podglądu.
+        const saved = frameDocument.querySelector('#flash_notice') || (
+            currentIssueUrl === pending.issueUrl &&
+            frameDocument.body?.matches('.controller-issues.action-show') &&
+            navigation?.redirectCount > 0
+        );
+
+        if (!saved) {
+            return;
+        }
+
+        try {
+            sessionStorage.setItem(RESTORE_PREVIEW_KEY, JSON.stringify({
+                parentUrl: location.href,
+                issueUrl: pending.issueUrl
+            }));
+
+            // Odświeżamy główną stronę, z której otwarto panel.
+            window.top.location.reload();
+        } catch (error) {
+            // Bez zapamiętanego podglądu nie odświeżamy strony głównej.
+            console.warn('[Redmine preview] Przygotowanie odświeżenia:', error);
+        }
+    }
+
+    function restorePreviewAfterReload() {
+        try {
+            const stored = sessionStorage.getItem(RESTORE_PREVIEW_KEY);
+
+            if (!stored) {
+                return;
+            }
+
+            // Stan wykorzystujemy tylko raz, zanim ponownie otworzymy panel.
+            sessionStorage.removeItem(RESTORE_PREVIEW_KEY);
+
+            const state = JSON.parse(stored);
+
+            if (
+                state?.parentUrl === location.href &&
+                typeof state.issueUrl === 'string' &&
+                isIssueUrl(state.issueUrl)
+            ) {
+                openPreview(state.issueUrl);
+            }
+        } catch (error) {
+            console.warn('[Redmine preview] Przywrócenie podglądu:', error);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Zamknięcie
     // -------------------------------------------------------------------------
 
     function closePanel() {
+        pendingIssueSave = null;
+
         if (!panel) {
             return;
         }
@@ -942,5 +1139,6 @@
     }
 
     setupDirectNavigationButtons();
+    restorePreviewAfterReload();
 
 })();
