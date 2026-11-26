@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Redmine - podgląd podzadań w iframe
 // @namespace    redmine-subtask-preview
-// @version      1.4.0
+// @version      1.4.1
 // @description  Podgląd podzadań Redmine w wysuwanym panelu iframe
 // @match        https://redmine.x-code.pl/issues*
 // @match        https://redmine.x-code.pl/projects/*
